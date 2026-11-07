@@ -648,11 +648,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
             }
         }
 
-        // cook the string
-        int bufferSize = sprintf((char *)UARTATxBuffer, "%u %.3f %.3f", ESCPulse, Voltage, Current);
+        // cook the string "Pulse: 1000 V: 24.120 C: 0.450 Force0: 0.012 Force1: -0.005 Force2: 0.103 Force3: 0.001 Force4: -0.021 Force5: 0.045"
+        int bufferSize = sprintf((char *)UARTATxBuffer, "Pulse: %u  V: %.3f  C: %.3f  ", ESCPulse, Voltage, Current);
         for (int i = 0; i < NUM_OF_CELLS; i++)
         {
-            bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, " %.3f", (float)RawCellReadings[i] * ForcePerADC[i] - ForceOffset[i]);
+            float forceReading = (float)RawCellReadings[i] * ForcePerADC[i] - ForceOffset[i];
+            bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "F%d: %.3f  ", i, forceReading);
         }
         bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "\n");
 
@@ -726,6 +727,26 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
                             __HAL_TIM_SET_COMPARE(&ESCSIG_HTIM, ESCSIG_CHANNEL, ESCPulse);
                         }
                         PrevESCPulse = receivedPulse;
+                    }
+                }
+                else if (UARTARxBuffer[0] == 'e' || UARTARxBuffer[0] == 'E')
+                {
+                    ReadEEPROM();
+                    while (HUARTA.gState != HAL_UART_STATE_READY);
+                    char eepromMsg[128];
+                    int len = sprintf(eepromMsg,
+                        "\r\n--- EEPROM CALIBRATION ---\r\n"
+                        "V: mult=%.6f, offset=%.3f\r\n"
+                        "A: mult=%.6f, offset=%.3f\r\n",
+                        VoltPerADC, VoltOffset, AmpPerADC, AmpOffset);
+                    HAL_UART_Transmit(&HUARTA, (uint8_t *)eepromMsg, len, 200);
+
+                    for (int i = 0; i < NUM_OF_CELLS; i++)
+                    {
+                        while (HUARTA.gState != HAL_UART_STATE_READY);
+                        len = sprintf(eepromMsg, "Cell %d: mult=%.6f, offset=%.3f\r\n",
+                                      i + 1, ForcePerADC[i], ForceOffset[i]);
+                        HAL_UART_Transmit(&HUARTA, (uint8_t *)eepromMsg, len, 200);
                     }
                 }
                 else if (UARTARxBuffer[0] == 'f' || UARTARxBuffer[0] == 'F')

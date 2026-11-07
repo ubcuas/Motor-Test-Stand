@@ -170,15 +170,17 @@
             this.dashboardGroupBox.TabIndex = 9;
             this.dashboardGroupBox.TabStop = false;
             this.dashboardGroupBox.Text = "Dashboard";
+            this.dashboardGroupBox.Enter += new System.EventHandler(this.dashboardGroupBox_Enter);
             // 
             // signalLabel
             // 
             this.signalLabel.AutoSize = true;
-            this.signalLabel.Location = new System.Drawing.Point(12, 125);
+            this.signalLabel.Location = new System.Drawing.Point(24, 240);
+            this.signalLabel.Margin = new System.Windows.Forms.Padding(6, 0, 6, 0);
             this.signalLabel.Name = "signalLabel";
-            this.signalLabel.Size = new System.Drawing.Size(39, 13);
+            this.signalLabel.Size = new System.Drawing.Size(91, 13);
             this.signalLabel.TabIndex = 2;
-            this.signalLabel.Text = "Signal:";
+            this.signalLabel.Text = "PWM Signal (μS):";
             // 
             // pulseNumericBox
             // 

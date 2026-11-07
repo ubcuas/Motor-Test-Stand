@@ -47,7 +47,7 @@ namespace UAS_Thrustlink
             try
             {
                 serialPort1.Write("P" + pulseNumericBox.Value.ToString() + "\n");
-                // richTextBox1.AppendText(DateTime.Now.ToString("HH:mm:ss:fff") + " Sent " + pulseNumericBox.Value.ToString() + "\n");
+                //richTextBox1.AppendText(DateTime.Now.ToString("HH:mm:ss:fff") + " Sent " + pulseNumericBox.Value.ToString() + "\n");
             }
             catch (Exception ex)
             {
@@ -143,17 +143,50 @@ namespace UAS_Thrustlink
             }
         }
 
+        private string rxBuffer = "";
+        private readonly object serialLock = new object();
         private void serialPort1_DataReceived(object sender, SerialDataReceivedEventArgs e)
         {
-            try
+            lock (serialLock)
             {
-                richTextBox1.AppendText(DateTime.Now.ToString("HH:mm:ss:fff") + " " + serialPort1.ReadLine() + "\n");
-
-                // serialPort1.DiscardInBuffer(); // to prevent congestion
-            }
-            catch (Exception ex)
-            {
-                richTextBox1.AppendText(DateTime.Now.ToString("HH:mm:ss:fff") + " " + ex.Message + "\n");
+                try
+                {
+                    if (!serialPort1.IsOpen) return;
+                    // Non-blocking read of whatever bytes have arrived
+                    rxBuffer += serialPort1.ReadExisting();
+                    // Process all complete lines terminated by '\n'
+                    int newlineIndex;
+                    while ((newlineIndex = rxBuffer.IndexOf('\n')) >= 0)
+                    {
+                        string data = rxBuffer.Substring(0, newlineIndex).TrimEnd('\r');
+                        rxBuffer = rxBuffer.Substring(newlineIndex + 1);
+                        if (!string.IsNullOrEmpty(data))
+                        {
+                            string timestamp = DateTime.Now.ToString("HH:mm:ss:fff");
+                            string message = $"{timestamp} {data}\n";
+                            if (richTextBox1.IsHandleCreated)
+                            {
+                                richTextBox1.BeginInvoke(new Action(() =>
+                                {
+                                    richTextBox1.AppendText(message);
+                                }));
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!serialPort1.IsOpen) return;
+                    string timestamp = DateTime.Now.ToString("HH:mm:ss:fff");
+                    string errorMessage = $"{timestamp} {ex.Message}\n";
+                    if (richTextBox1.IsHandleCreated)
+                    {
+                        richTextBox1.BeginInvoke(new Action(() =>
+                        {
+                            richTextBox1.AppendText(errorMessage);
+                        }));
+                    }
+                }
             }
         }
 
@@ -198,6 +231,11 @@ namespace UAS_Thrustlink
         private void saveFileDialog1_FileOk(object sender, CancelEventArgs e)
         {
             richTextBox1.SaveFile(saveFileDialog1.FileName, RichTextBoxStreamType.PlainText);
+        }
+
+        private void dashboardGroupBox_Enter(object sender, EventArgs e)
+        {
+
         }
     }
 }
