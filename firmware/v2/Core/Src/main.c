@@ -29,7 +29,13 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+// all six HX717 data pins sit on GPIOB, so one IDR read samples every cell at once
+#define ALL_CELL_PINS (CELL1_Pin | CELL2_Pin | CELL3_Pin | CELL4_Pin | CELL5_Pin | CELL6_Pin)
 
+// ESC failsafe: if no valid P command arrives within this time, throttle returns to minimum (motor off).
+// The host must therefore keep re-sending the throttle command (e.g. every 100-200 ms) to keep the motor running.
+#define ESC_FAILSAFE_TIMEOUT_MS 500
+#define ESC_PULSE_MIN 1000
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -65,6 +71,8 @@ uint16_t HX717DataPins[NUM_OF_CELLS] = {
     CELL5_Pin,
     CELL6_Pin};
 int32_t RawCellReadings[NUM_OF_CELLS];
+static uint32_t ShiftReg[NUM_OF_CELLS]; // bits are shifted in here, copied to RawCellReadings when complete
+volatile uint8_t ForceReady = 0;        // set by the pulse callback when a full read finishes
 int8_t PulseCounter = -1;
 
 uint16_t RawADCReadings[2];
@@ -85,6 +93,9 @@ uint8_t UARTATxBuffer[UART_TX_BUFFER_SIZE];
 
 uint16_t ESCPulse = 1000;
 uint16_t PrevESCPulse;
+uint32_t LastESCCommandTick = 0; // HAL tick of the last valid P command (failsafe timer)
+uint32_t LastPrintTick = 0;      // HAL tick of the last serial line (used to detect missing force data)
+volatile uint8_t EEPROMDumpRequested = 0; // set by the 'e' command, handled in the main loop
 
 uint8_t EEPROMWriteBuffer[EEPROM_PAGE_SIZE]; // 16 bytes page size
 /* USER CODE END PV */
@@ -145,6 +156,11 @@ int main(void)
     MX_TIM2_Init();
     MX_TIM6_Init();
     /* USER CODE BEGIN 2 */
+    // lower number = higher priority
+    HAL_NVIC_SetPriority(TIM2_IRQn, 0, 0);
+    HAL_NVIC_SetPriority(TIM6_DAC_IRQn, 2, 0);
+    HAL_NVIC_SetPriority(USART3_IRQn, 3, 0);
+
     HX717_Init();
     ReadEEPROM();
 
@@ -159,6 +175,59 @@ int main(void)
         /* USER CODE END WHILE */
 
         /* USER CODE BEGIN 3 */
+        // 'e' command: re-read the EEPROM and print the calibration values
+        if (EEPROMDumpRequested)
+        {
+            EEPROMDumpRequested = 0;
+            ReadEEPROM();
+
+            char eepromMsg[128];
+            while (HUARTA.gState != HAL_UART_STATE_READY);
+            int len = sprintf(eepromMsg,
+                              "\r\n--- EEPROM CALIBRATION ---\r\n"
+                              "V: mult=%.6f, offset=%.3f\r\n"
+                              "A: mult=%.6f, offset=%.3f\r\n",
+                              VoltPerADC, VoltOffset, AmpPerADC, AmpOffset);
+            HAL_UART_Transmit(&HUARTA, (uint8_t *)eepromMsg, len, 200);
+
+            for (int i = 0; i < NUM_OF_CELLS; i++)
+            {
+                while (HUARTA.gState != HAL_UART_STATE_READY);
+                len = sprintf(eepromMsg, "Cell %d: mult=%.6f, offset=%.3f\r\n",
+                              i + 1, ForcePerADC[i], ForceOffset[i]);
+                HAL_UART_Transmit(&HUARTA, (uint8_t *)eepromMsg, len, 200);
+            }
+        }
+
+        // print one line per completed force read (so no duplicates), outside any interrupt.
+        // If no force read completes for 500 ms, print a diagnostic line instead so the serial never goes silent.
+        uint8_t stale = (!ForceReady) && ((HAL_GetTick() - LastPrintTick) > 500);
+        if ((ForceReady || stale) && HUARTA.gState == HAL_UART_STATE_READY)
+        {
+            ForceReady = 0;
+            LastPrintTick = HAL_GetTick();
+
+            // cook the string "Throttle: 1000 V: 24.120 C: 0.450 F1: 0.012 F2: -0.005 ..."
+            int bufferSize = sprintf((char *)UARTATxBuffer, "Throttle: %u  V: %.3f  C: %.3f  ", ESCPulse, Voltage, Current);
+            if (stale)
+            {
+                // DOUT bits: a 1 means that HX717 is not signalling data-ready (or is floating / not connected)
+                bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "NO FORCE DATA  DOUT=0x%04X  PC=%d\n",
+                                      (unsigned int)(GPIOB->IDR & ALL_CELL_PINS), (int)PulseCounter);
+            }
+            else
+            {
+                for (int i = 0; i < NUM_OF_CELLS; i++)
+                {
+                    float forceReading = (float)RawCellReadings[i] * ForcePerADC[i] - ForceOffset[i];
+                    bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "F%d: %.3f  ", i + 1, forceReading);
+                }
+                bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "\n");
+            }
+
+            // write to serial
+            HAL_UART_Transmit_IT(&HUARTA, UARTATxBuffer, bufferSize);
+        }
     }
     /* USER CODE END 3 */
 }
@@ -576,9 +645,10 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 void HX717_Init(void)
 {
-    __HAL_TIM_SET_COMPARE(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL, 20); // 100% duty cycle
+    __HAL_TIM_SET_COMPARE(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL, 20);
     HAL_TIM_PWM_Start(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL);
     HAL_Delay(1); // wait
+    // Park the counter above the active compare value (20), so the clock pin is driven low before the channel is stopped.
     __HAL_TIM_SET_COUNTER(&CELLAMP_CLK_HTIM, 0xffff);
     HAL_TIM_PWM_Stop(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL);
     __HAL_TIM_SET_COMPARE(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL, 10);
@@ -620,73 +690,66 @@ void ReadEEPROM(void)
     memcpy((uint8_t *)(&ForceOffset[5]), &readBuffer[4 * 15], 4);
 }
 
+// TIM6: periodic tick. Checks failsafe and initiates Voltage, Current and Force read
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     // periodic interrupt
     if (htim == &PERIODIC_INT_HTIM)
     {
-        // start next cycle read
-        if (HAL_GPIO_ReadPin(GPIOB, CELL1_Pin | CELL2_Pin | CELL3_Pin | CELL4_Pin | CELL5_Pin | CELL6_Pin) == 0 && PulseCounter == 0)
+        // ESC failsafe: command link went quiet while throttle is up, so cut the motor
+        if (ESCPulse != ESC_PULSE_MIN && (HAL_GetTick() - LastESCCommandTick) > ESC_FAILSAFE_TIMEOUT_MS)
+        {
+            ESCPulse = ESC_PULSE_MIN;
+            PrevESCPulse = 0; // the next command must be confirmed twice again before it takes effect
+            __HAL_TIM_SET_COMPARE(&ESCSIG_HTIM, ESCSIG_CHANNEL, ESC_PULSE_MIN);
+        }
+
+        // voltage/current ADC runs every tick and cans keep updating even if no force read starts
+        HAL_ADC_Start_DMA(&hadc2, (uint32_t *)RawADCReadings, 2);
+
+        // start next cycle read only if all HX717 DOUT lines are low (data ready) and no read is in progress
+        if (PulseCounter == 0 && (GPIOB->IDR & ALL_CELL_PINS) == 0)
         {
             // read channel A with 128 gain (HX717 datasheet)
             HAL_TIM_PWM_Start_IT(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL);
         }
-
-        // start adc reading
-        HAL_ADC_Start_DMA(&hadc2, (uint32_t *)RawADCReadings, 2);
-
-        // extend RawCellReadings sign bits
-        for (int i = 0; i < NUM_OF_CELLS; i++)
-        {
-            if ((RawCellReadings[i] & (1 << 23)) != 0)
-            {
-                RawCellReadings[i] |= 0xff000000;
-            }
-            else
-            {
-                RawCellReadings[i] &= 0x00ffffff;
-            }
-        }
-
-        // cook the string "Pulse: 1000 V: 24.120 C: 0.450 Force0: 0.012 Force1: -0.005 Force2: 0.103 Force3: 0.001 Force4: -0.021 Force5: 0.045"
-        int bufferSize = sprintf((char *)UARTATxBuffer, "Pulse: %u  V: %.3f  C: %.3f  ", ESCPulse, Voltage, Current);
-        for (int i = 0; i < NUM_OF_CELLS; i++)
-        {
-            float forceReading = (float)RawCellReadings[i] * ForcePerADC[i] - ForceOffset[i];
-            bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "F%d: %.3f  ", i, forceReading);
-        }
-        bufferSize += sprintf((char *)UARTATxBuffer + bufferSize, "\n");
-
-        // write to serial
-        HAL_UART_Transmit_IT(&HUARTA, UARTATxBuffer, bufferSize);
     }
 }
 
+// TIM2: fires on each clock pulse compare match
 void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
 {
-    // cell amp clock falling edge
-    if (htim == &CELLAMP_CLK_HTIM)
+    if (htim != &CELLAMP_CLK_HTIM)
     {
-        PulseCounter++;
+        return;
+    }
 
-        // read all the bits
-        if (PulseCounter <= 24)
+    // sample all six data pins at once, right after the clock edge
+    uint32_t idr = GPIOB->IDR;
+    PulseCounter++;
+
+    // read all the bits
+    if (PulseCounter <= 24)
+    {
+        for (int i = 0; i < NUM_OF_CELLS; i++)
         {
-            for (int i = 0; i < NUM_OF_CELLS; i++)
-            {
-                RawCellReadings[i] <<= 1;
-                if (HAL_GPIO_ReadPin(HX717DataPorts[i], HX717DataPins[i]))
-                {
-                    RawCellReadings[i] |= 1;
-                }
-            }
+            ShiftReg[i] = (ShiftReg[i] << 1) | ((idr & HX717DataPins[i]) ? 1u : 0u);
         }
-        else if (PulseCounter >= 25)
+    }
+    else
+    {
+        // 25th pulse: selects channel A / gain 128 for the next conversion, then stop the clock
+        __HAL_TIM_SET_COUNTER(&CELLAMP_CLK_HTIM, __HAL_TIM_GET_AUTORELOAD(&CELLAMP_CLK_HTIM)); // set pin low
+        HAL_TIM_PWM_Stop_IT(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL);                           // stop clock pulses
+
+        for (int i = 0; i < NUM_OF_CELLS; i++)
         {
-            __HAL_TIM_SET_COUNTER(&CELLAMP_CLK_HTIM, 0xffff);            // set pin low
-            HAL_TIM_PWM_Stop_IT(&CELLAMP_CLK_HTIM, CELLAMP_CLK_CHANNEL); // stop clock pulses
-            PulseCounter = 0;                                            // reset counter
+            RawCellReadings[i] = (int32_t)(ShiftReg[i] << 8) >> 8; // sign-extend 24 bits to 32
+            ShiftReg[i] = 0;
         }
+
+        PulseCounter = 0; // reset counter
+        ForceReady = 1;   // tell the main loop a fresh sample exists
     }
 }
 
@@ -721,6 +784,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 
                     if (receivedPulse >= 1000 && receivedPulse <= 2000)
                     {
+                        LastESCCommandTick = HAL_GetTick(); // any valid command counts as a keepalive
+
                         if (receivedPulse == PrevESCPulse)
                         {
                             ESCPulse = receivedPulse;
@@ -731,23 +796,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
                 }
                 else if (UARTARxBuffer[0] == 'e' || UARTARxBuffer[0] == 'E')
                 {
-                    ReadEEPROM();
-                    while (HUARTA.gState != HAL_UART_STATE_READY);
-                    char eepromMsg[128];
-                    int len = sprintf(eepromMsg,
-                        "\r\n--- EEPROM CALIBRATION ---\r\n"
-                        "V: mult=%.6f, offset=%.3f\r\n"
-                        "A: mult=%.6f, offset=%.3f\r\n",
-                        VoltPerADC, VoltOffset, AmpPerADC, AmpOffset);
-                    HAL_UART_Transmit(&HUARTA, (uint8_t *)eepromMsg, len, 200);
-
-                    for (int i = 0; i < NUM_OF_CELLS; i++)
-                    {
-                        while (HUARTA.gState != HAL_UART_STATE_READY);
-                        len = sprintf(eepromMsg, "Cell %d: mult=%.6f, offset=%.3f\r\n",
-                                      i + 1, ForcePerADC[i], ForceOffset[i]);
-                        HAL_UART_Transmit(&HUARTA, (uint8_t *)eepromMsg, len, 200);
-                    }
+                    // request an EERPROM dump in the main loop
+                    EEPROMDumpRequested = 1;
                 }
                 else if (UARTARxBuffer[0] == 'f' || UARTARxBuffer[0] == 'F')
                 {
